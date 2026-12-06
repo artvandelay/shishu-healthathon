@@ -77,14 +77,16 @@ def which_item_prompt(pack: PackConfig, state: CallState) -> str:
     w, ordered = (pack.prompts.get("roster_format") or {}).get("which_item") or {}, state.ordered_roster
     parts = []
     for i, c in enumerate(ordered):
-        fem, name = c.tag == "female", (c.name or "").strip()
-        gender = "female" if fem else ("male" if name or c.tag == "male" else "other")
+        name = (c.name or "").strip()
+        # Sex is whatever she said. A name is not a sex: "रीना" with no tag is not a boy, and the male
+        # template ("वाले" / "बेटे") is only for a child she called a boy.
+        gender = "female" if c.tag == "female" else ("male" if c.tag == "male" else "other")
         # "The middle child" only exists when the three ages are strictly ordered. A twin who merely ties for
         # youngest is not middle, and appending the suffix there would also break the twin labels apart, hiding
         # the collision from `counts` below so both twins were read out with one identical age label.
         is_middle = len(ordered) == 3 and i == 1 and ordered[0].age_years > c.age_years > ordered[2].age_years
-        parts.append(str(w.get(f"named_{gender}" if name else f"unnamed_{gender}", "{age} {name}" if name else "{age}")).format(age=c.age_label, name=name)
-                     + (str(w.get("middle_female" if fem else "middle_male", "")) if is_middle else ""))
+        suffix = str(w.get(f"middle_{gender}", "")) if is_middle and gender != "other" else ""
+        parts.append(str(w.get(f"named_{gender}" if name else f"unnamed_{gender}", "{age} {name}" if name else "{age}")).format(age=c.age_label, name=name) + suffix)
     # Equal-age twins render identically, so a repeated label is ambiguous out loud: number only the collisions.
     ords, counts, seen = list(w.get("ordinals") or ()), {p: parts.count(p) for p in parts}, {}
     for i, p in enumerate(parts):
@@ -352,9 +354,18 @@ def _which_item(pack: PackConfig, st: CallState, cmd: TurnCommand, spec: Questio
     red = _redact_note(cmd, spec.id)
     note = rec.note.append(utt, redacted=red) if (utt and keep) else rec.note
     rec, ids = rec.model_copy(update={"note": note}), _ids(st, cmd.item_ref) if cmd.outcome is not TurnOutcome.NOT_ABOUT_ACTIVE else []
-    if not (ids or cmd.outcome is TurnOutcome.UNKNOWN or _bump(st.cursor)):
-        st.answers[spec.id] = rec
-        return st.cursor
+    if not ids:
+        # A per-child question with no child is not a finding, and its followup would be about nobody.
+        # "पता नहीं कौन" is UNKNOWN. Two misses that never name a child are UNANSWERED. Either way the
+        # call moves on, and her words stay on the note instead of becoming a household yes.
+        if cmd.outcome is TurnOutcome.UNKNOWN:
+            st.answers[spec.id] = rec.model_copy(update={"state": AnswerStatus.UNKNOWN, "item_ids": []})
+            return None
+        if not _bump(st.cursor):
+            st.answers[spec.id] = rec
+            return st.cursor
+        st.answers[spec.id] = rec.model_copy(update={"state": AnswerStatus.UNANSWERED, "item_ids": []})
+        return None
     rec = st.answers[spec.id] = rec.model_copy(update={"item_ids": ids})
     open_f = [i for i, f in enumerate(spec.followups)
               if f not in rec.followups or (rec.followups[f].state is not AnswerStatus.CONCERN and not rec.followups[f].note.verbatim)]
